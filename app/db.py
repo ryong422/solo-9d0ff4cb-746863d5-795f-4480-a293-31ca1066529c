@@ -20,10 +20,30 @@ payload row, and ``payloads.refcount`` counts every reference:
 * ``origin`` records whether a volume block is still inherited from the base,
   was explicitly zeroed, or was written by the client.
 
+A ``NULL`` ``data`` column means the logical block content is all zeros (or the
+slot is free): no block bytes are stored at all, and reads synthesise a zero
+buffer of ``block_size`` bytes.  Zero blocks therefore stay content-addressed
+and shared, without paying a physical block per zero payload.  Free slots are
+kept (same id, same block size) so later writes can recycle them, but they too
+carry no bytes.
+
 When a reference is dropped (overwrite, volume deletion, base retirement) the
-refcount is decremented and, if it reaches zero, the payload row is deleted.
-That is the reclamation step: bytes that no volume inherits become reusable
-for later writes, and SQLite reuses the freed pages.
+refcount is decremented and, if it reaches zero, the payload row becomes a free
+slot: its content address is cleared and its data is set to ``NULL``.  That is
+the reclamation step: bytes that no volume inherits become reusable for later
+writes, and SQLite reuses the freed pages.  ``reclaim_events.data_bytes``
+records the *logical* block size (``block_size``), not the physically stored
+bytes, so the audit trail stays meaningful when zero blocks store nothing.
+
+Schema upgrades
+---------------
+``initialise`` upgrades a version-1 database in one ``BEGIN IMMEDIATE``
+transaction: it rebuilds ``payloads`` with nullable ``data`` and rewrites every
+all-zero payload (including free slots) to ``NULL``.  The old table's pages go
+on SQLite's freelist, so the freed space is reused by later writes.  If the
+process dies mid-upgrade the transaction is rolled back by SQLite (WAL
+recovery); ``schema_version`` is still 1, so the next start simply runs the
+upgrade again.  Committed rows and ``reclaim_events`` are preserved.
 
 Bases move ``active -> retiring -> retired``.  Retirement is split into
 *prepare* (volumes keep serving and accepting writes) and *commit*, which drops
@@ -41,8 +61,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
+# ``payloads.data`` is NULL for all-zero content and for free slots.  Every
+# other row stores exactly ``block_size`` bytes.  Older (version 1) databases
+# are upgraded by :meth:`Database.initialise`.
 _SCHEMA = """
 PRAGMA foreign_keys = ON;
 
@@ -69,15 +92,17 @@ CREATE TABLE IF NOT EXISTS payloads (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     block_size   INTEGER NOT NULL CHECK (block_size > 0),
     -- Content address of the live payload; NULL while the slot is on the free
-    -- list (free slots are zero-filled so retired data is not recoverable).
+    -- list.  The digest of an all-zero block is stored like any other hash.
     content_hash TEXT,
-    data         BLOB NOT NULL,
+    -- NULL means "all zeros": no block bytes are stored.  Free slots are also
+    -- NULL, so reclaimed space is given back to SQLite immediately.
+    data         BLOB,
     refcount     INTEGER NOT NULL DEFAULT 0 CHECK (refcount >= 0),
     free         INTEGER NOT NULL DEFAULT 0 CHECK (free IN (0, 1)),
     reuse_count  INTEGER NOT NULL DEFAULT 0 CHECK (reuse_count >= 0),
     created_at   TEXT NOT NULL,
     freed_at     TEXT,
-    CHECK (length(data) = block_size),
+    CHECK (data IS NULL OR length(data) = block_size),
     CHECK ((free = 1) = (content_hash IS NULL))
 );
 
@@ -213,31 +238,122 @@ class Database:
                 existing = conn.execute(
                     "SELECT value FROM meta WHERE key = 'schema_version'"
                 ).fetchone() if self._has_meta(conn) else None
-                if existing is not None and int(existing["value"]) > SCHEMA_VERSION:
+                version = int(existing["value"]) if existing is not None else 0
+                if version > SCHEMA_VERSION:
                     raise RuntimeError(
                         f"database schema version {existing['value']} is newer than "
                         f"this service supports ({SCHEMA_VERSION}); refusing to open"
                     )
+                # ``executescript`` commits implicitly, so it runs before the
+                # upgrade transaction.  Everything it creates is idempotent:
+                # on a version-1 database ``payloads`` already exists and is
+                # left untouched until the upgrade rebuilds it.
                 conn.executescript(_SCHEMA)
-                conn.execute(
-                    "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (str(SCHEMA_VERSION),),
-                )
+                if version < 2:
+                    # The rebuild drops and renames ``payloads`` while other
+                    # tables still carry foreign keys to it.  Disabling the
+                    # check for this connection is safe: ids are preserved and
+                    # ``foreign_key_check`` validates the result below.
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        # Another process may have completed the upgrade while we
+                        # waited for the write lock; re-read the version inside
+                        # the transaction so the rebuild runs at most once.
+                        current = conn.execute(
+                            "SELECT value FROM meta WHERE key = 'schema_version'"
+                        ).fetchone()
+                        current_version = int(current["value"]) if current else 0
+                        if current_version < 2 and version == 1:
+                            Database._upgrade_v1_to_v2(conn)
+                        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                        if violations:
+                            raise RuntimeError(
+                                f"schema upgrade left {len(violations)} dangling "
+                                "foreign-key reference(s); rolling back"
+                            )
+                        conn.execute(
+                            "INSERT INTO meta(key, value) "
+                            "VALUES('schema_version', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (str(SCHEMA_VERSION),),
+                        )
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        conn.execute("ROLLBACK")
+                        raise
+                    finally:
+                        conn.execute("PRAGMA foreign_keys = ON")
                 # Crash recovery.  ``retiring`` is a transient state committed
                 # by the prepare endpoint.  Commit itself is one transaction
                 # that either removed the base's references completely or did
                 # not run at all, so a prepared-but-not-committed base is still
                 # fully usable after a restart.  Volumes never depend on the
                 # base row for reads, so restoring ``active`` affects no volume.
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     "UPDATE bases SET status = 'active', "
                     "retirement_prepared_at = NULL "
                     "WHERE status = 'retiring'"
                 )
-                conn.commit()
+                conn.execute("COMMIT")
             finally:
                 conn.close()
+
+    @staticmethod
+    def _upgrade_v1_to_v2(conn: sqlite3.Connection) -> None:
+        """Rebuild ``payloads`` with nullable ``data`` and drop stored zeros.
+
+        Runs inside the caller's transaction, so an interruption rolls the
+        whole upgrade back (the version stays 1 and the next start retries it).
+        Every all-zero payload -- live or free -- becomes ``data = NULL``.  The
+        old table (and therefore its bytes) is dropped, which hands its pages
+        back to SQLite's freelist for reuse instead of leaving a full-size zero
+        block on disk.  Row ids, refcounts, hashes and ``reclaim_events`` are
+        preserved.
+        """
+        conn.execute(
+            """
+            CREATE TABLE payloads_v2 (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                block_size   INTEGER NOT NULL CHECK (block_size > 0),
+                content_hash TEXT,
+                data         BLOB,
+                refcount     INTEGER NOT NULL DEFAULT 0 CHECK (refcount >= 0),
+                free         INTEGER NOT NULL DEFAULT 0 CHECK (free IN (0, 1)),
+                reuse_count  INTEGER NOT NULL DEFAULT 0 CHECK (reuse_count >= 0),
+                created_at   TEXT NOT NULL,
+                freed_at     TEXT,
+                CHECK (data IS NULL OR length(data) = block_size),
+                CHECK ((free = 1) = (content_hash IS NULL))
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO payloads_v2
+                (id, block_size, content_hash, data, refcount, free,
+                 reuse_count, created_at, freed_at)
+            SELECT id, block_size, content_hash,
+                   CASE
+                       WHEN data IS NULL THEN NULL
+                       WHEN data = zeroblob(length(data)) THEN NULL
+                       ELSE data
+                   END,
+                   refcount, free, reuse_count, created_at, freed_at
+            FROM payloads
+            """
+        )
+        conn.execute("DROP TABLE payloads")
+        conn.execute("ALTER TABLE payloads_v2 RENAME TO payloads")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_payload_content "
+            "ON payloads(block_size, content_hash) WHERE free = 0"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_payload_free "
+            "ON payloads(block_size, free)"
+        )
 
     @staticmethod
     def _has_meta(conn: sqlite3.Connection) -> bool:

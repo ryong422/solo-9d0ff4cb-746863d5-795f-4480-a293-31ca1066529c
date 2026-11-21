@@ -17,9 +17,19 @@ images, exposed as a FastAPI service and persisted in a single SQLite database.
   inherited content and every acknowledged write is preserved. Base blocks no
   volume inherits any more are released and recycled into a free-slot pool that
   later writes reuse.
+* **Zero blocks store no bytes.** An all-zero block (explicitly zeroed, part of
+  a zero-only base, or written as zeros) is content-addressed and shared like
+  any other block, but its payload row has `data = NULL`; reads synthesise the
+  zeros. Free slots are emptied the same way, so reclaiming a block hands its
+  pages back to SQLite immediately instead of leaving a zero-filled block.
 * All state is committed in SQLite WAL transactions with `synchronous=FULL`, so
   after a crash or `SIGKILL` a volume remains readable and writable, and a base
   is either fully usable or fully retired (never half-removed).
+* Older databases are upgraded in place on startup: v1 → v2 rebuilds the
+  payload table and drops every stored zero block, returning its space to
+  SQLite for reuse. The upgrade is one transaction, so an interrupted upgrade
+  is retried on the next start without losing committed data or reclaim
+  history.
 
 ## Run with Docker Compose
 
@@ -51,6 +61,7 @@ python scripts/demo.py --url http://localhost:8000
 The script performs the whole workflow and asserts each step:
 
 1. import a base of three 8-byte blocks (two of them identical → stored once),
+   plus a zero-only base whose blocks store no bytes,
 2. create two volumes from it (both share the base payloads),
 3. read an unwritten block → base content,
 4. write a block on one volume and zero a block on the other,
@@ -58,7 +69,7 @@ The script performs the whole workflow and asserts each step:
 6. `commit` retirement, then read back: late write, earlier write, zeroed block
    and untouched inherited block all survive; direct base read → `410`,
 7. delete the volumes, observe reclaimed slots and a later write reusing them,
-8. run `/verify`.
+8. run `/stats` to show logical vs actually stored bytes and `/verify`.
 
 ## API summary
 
@@ -82,7 +93,7 @@ The script performs the whole workflow and asserts each step:
 | PUT | `/volumes/{id}/blocks/{i}/raw` | Write a block (raw octet-stream) |
 | POST | `/volumes/{id}/blocks/{i}/zero` | Zero a block |
 | DELETE | `/volumes/{id}` | Delete a volume and release its blocks |
-| GET | `/stats` | Storage, reference and reclamation stats |
+| GET | `/stats` | Logical block bytes, actually stored bytes, references and reclamation |
 | GET | `/verify` | Full consistency audit (`ok` plus issue list) |
 | GET | `/reclaim-events` | Reclamation audit trail (including slot reuse) |
 | GET | `/healthz` | Liveness probe |
@@ -93,9 +104,12 @@ block, 65 536 blocks and 256 MiB per base).
 ## Data model
 
 * `payloads` — one row per stored block payload, keyed by
-  `(block_size, sha256)`, with a `refcount`. Released rows keep their slot,
-  become zero-filled and unaddressable (`free = 1`), and are recycled by later
-  writes (`reuse_count`, `reclaim_events.reused_at`).
+  `(block_size, sha256)`, with a `refcount`. `data IS NULL` means all-zero
+  content (including free slots), so zero blocks and reclaimed slots store no
+  block bytes. Released rows keep their id and block size, become empty and
+  unaddressable (`free = 1`), and are recycled by later writes (`reuse_count`,
+  `reclaim_events.reused_at`). `reclaim_events.data_bytes` records the logical
+  block size.
 * `bases` / `base_blocks` — the read-only catalogue and its block → payload map.
 * `volumes` / `volume_blocks` — each volume block maps to a payload with an
   `origin` of `base`, `written` or `zeroed`.
@@ -117,8 +131,8 @@ uvicorn app.main:app --reload        # BLOCKSTORE_DB defaults to ./blockstore.db
 ## Tests and checks
 
 ```bash
-pytest -q                            # 40 tests: blocks, dedup, retirement,
-                                     # concurrency, restart/crash recovery
+pytest -q                            # blocks, dedup, retirement, zero storage,
+                                     # schema upgrade, concurrency, crash recovery
 python scripts/check.py              # static review checks
 python scripts/crash_check.py        # SIGKILL during write bursts and commits
 python scripts/demo.py --url ...     # end-to-end demo against a live service

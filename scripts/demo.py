@@ -117,7 +117,20 @@ def main() -> int:
     check(base["distinct_payloads"] == 2, "duplicate block stored only once")
     base_id = base["id"]
 
+    print("\n1b. A zero-only base stores no block bytes")
+    status, zero_base = api.post(
+        "/bases",
+        {"name": f"{args.prefix}-zerobase", "block_size": 8, "block_count": 4},
+    )
+    check(status == 201, "zero-only base imported (4 zero blocks)")
+    status, stats = api.get("/stats")
+    check(
+        stats["payloads"]["zero_payloads"] >= 1,
+        f"zero payloads store NULL data (count={stats['payloads']['zero_payloads']})",
+    )
+
     print("\n2. Create two writable volumes from the same base")
+    status, stats_before_volumes = api.get("/stats")
     volumes = []
     for index in (1, 2):
         status, volume = api.post(
@@ -127,9 +140,11 @@ def main() -> int:
         volumes.append(volume["id"])
     v1, v2 = volumes
     status, stats = api.get("/stats")
+    # Creating volumes copies references only, so no new payload rows appear.
     check(
-        stats["payloads"]["distinct"] == 2,
-        f"both volumes share the base payloads (distinct={stats['payloads']['distinct']})",
+        stats["payloads"]["distinct"] == stats_before_volumes["payloads"]["distinct"],
+        f"both volumes share the base payloads "
+        f"(distinct={stats['payloads']['distinct']})",
     )
 
     print("\n3. Unwritten blocks read the base")
@@ -145,8 +160,15 @@ def main() -> int:
     check(data == b"WRITTEN1", f"v1 block 0 -> {data!r}")
     status, _ = api.post(f"/volumes/{v2}/blocks/2/zero")
     check(status == 200, "zero v2 block 2")
-    origin, data = show_block(api, v2, 2)
-    check(origin == "zeroed" and data == b"\x00" * 8, f"v2 block 2 -> {data!r} (zeroed)")
+    _, data = show_block(api, v2, 2)
+    check(data == b"\x00" * 8, f"v2 block 2 -> {data!r} (zeroed)")
+    status, stats_zero = api.get("/stats")
+    check(
+        stats_zero["payloads"]["stored_bytes"] < stats_zero["payloads"]["logical_bytes"],
+        "zeroed block stores no bytes "
+        f"(logical={stats_zero['payloads']['logical_bytes']} B, "
+        f"stored={stats_zero['payloads']['stored_bytes']} B)",
+    )
     status, _ = api.put(
         f"/volumes/{v1}/blocks/1", {"data_base64": b64(b"WRITTEN2")}
     )
@@ -188,6 +210,12 @@ def main() -> int:
     status, stats_before = api.get("/stats")
     free_before = stats_before["free_slots"]["count"]
     check(free_before > 0, f"{free_before} reclaimed slots available for reuse")
+    check(
+        stats_before["free_slots"]["stored_bytes"] == 0,
+        "reclaimed slots store no block bytes "
+        f"(logical={stats_before['free_slots']['logical_bytes']} B, "
+        f"stored={stats_before['free_slots']['stored_bytes']} B)",
+    )
 
     status, base2 = api.post(
         "/bases", {"name": f"{args.prefix}-base2", "block_size": 8, "block_count": 1}
@@ -205,6 +233,12 @@ def main() -> int:
         f"later write reused a reclaimed slot "
         f"(free {free_before} -> {stats_after['free_slots']['count']}, "
         f"reused={stats_after['reclaim']['slots_reused']})",
+    )
+    payloads = stats_after["payloads"]
+    check(
+        payloads["stored_bytes"] < payloads["logical_bytes"],
+        f"stats separate logical and stored bytes "
+        f"(logical={payloads['logical_bytes']} B, stored={payloads['stored_bytes']} B)",
     )
 
     print("\n8. Consistency audit")

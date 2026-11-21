@@ -13,9 +13,14 @@ Key invariants
    need the base to serve a read, which is what makes base removal safe.
 3. References are only dropped inside the same transaction that removes the
    referring row, so a crash can never leave refcounts inconsistent.
-4. Unreferenced payloads are deleted immediately and a ``reclaim_events`` row
-   records the released bytes.  SQLite puts their pages on the freelist, where
-   the next writes reuse them.
+4. Unreferenced payloads become free slots in place: ``data`` is set to NULL,
+   so no block bytes remain on disk.  Free slots keep their id and block size,
+   are recorded in ``reclaim_events`` and are recycled by later writes of the
+   same size.  SQLite reuses the freed pages.
+5. ``payloads.data IS NULL`` means the logical content is all zeros.  Zero
+   blocks are content-addressed like any other byte pattern, so all zero
+   payloads share one row -- but no bytes are stored for them.  Reads
+   synthesise ``bytes(block_size)`` and hashes are computed from those zeros.
 """
 
 from __future__ import annotations
@@ -79,6 +84,21 @@ def validate_geometry(block_size: int, block_count: int) -> None:
 # ---------------------------------------------------------------------------
 # payload / refcount helpers (must be called inside a write transaction)
 # ---------------------------------------------------------------------------
+def _stored_value(data: bytes) -> bytes | None:
+    """Bytes to persist for ``data``: ``None`` for an all-zero block.
+
+    A NULL ``data`` column is the compact representation of a zero block, so a
+    zero payload costs no block storage while still being content-addressed and
+    shared like any other payload.
+    """
+    return None if not any(data) else data
+
+
+def _payload_bytes(block_size: int, data: bytes | None) -> bytes:
+    """Materialise a payload's logical content (``None`` means all zeros)."""
+    return bytes(block_size) if data is None else bytes(data)
+
+
 def _acquire_payload(
     conn: sqlite3.Connection, block_size: int, data: bytes, now: str
 ) -> int:
@@ -108,7 +128,7 @@ def _acquire_payload(
         conn.execute(
             "UPDATE payloads SET content_hash = ?, data = ?, free = 0, "
             "freed_at = NULL, reuse_count = reuse_count + 1 WHERE id = ?",
-            (digest, data, payload_id),
+            (digest, _stored_value(data), payload_id),
         )
         conn.execute(
             "UPDATE reclaim_events SET reused_at = ? "
@@ -121,7 +141,7 @@ def _acquire_payload(
     cursor = conn.execute(
         "INSERT INTO payloads(block_size, content_hash, data, refcount, free, "
         "created_at) VALUES (?, ?, ?, 0, 0, ?)",
-        (block_size, digest, data, now),
+        (block_size, digest, _stored_value(data), now),
     )
     return int(cursor.lastrowid)
 
@@ -135,18 +155,18 @@ def _add_ref(
 ) -> bool:
     """Adjust a payload's refcount; free the slot when it hits zero.
 
-    Freeing overwrites the bytes with zeros, clears the content address and
-    puts the slot on the free list, so its pages are reusable for later writes
-    and the retired content is no longer stored.  Returns ``True`` when the
-    payload was released.
+    Freeing clears the bytes (``data = NULL``), the content address and puts
+    the slot on the free list, so its pages are reusable for later writes and
+    the retired content is no longer stored.  The reclaim event records the
+    logical block size, which stays meaningful when nothing was stored.
+    Returns ``True`` when the payload was released.
     """
     conn.execute(
         "UPDATE payloads SET refcount = refcount + ? WHERE id = ? AND free = 0",
         (delta, payload_id),
     )
     row = conn.execute(
-        "SELECT id, block_size, refcount, free, length(data) AS data_bytes "
-        "FROM payloads WHERE id = ?",
+        "SELECT id, block_size, refcount, free FROM payloads WHERE id = ?",
         (payload_id,),
     ).fetchone()
     if row is None:
@@ -159,9 +179,9 @@ def _add_ref(
         raise ServiceError(500, "refcount underflow detected", "internal_invariant")
     if int(row["refcount"]) == 0:
         conn.execute(
-            "UPDATE payloads SET content_hash = NULL, data = ?, free = 1, "
+            "UPDATE payloads SET content_hash = NULL, data = NULL, free = 1, "
             "freed_at = ? WHERE id = ?",
-            (bytes(int(row["block_size"])), now, payload_id),
+            (now, payload_id),
         )
         conn.execute(
             "INSERT INTO reclaim_events(payload_id, block_size, data_bytes, reason, "
@@ -169,7 +189,7 @@ def _add_ref(
             (
                 payload_id,
                 int(row["block_size"]),
-                int(row["data_bytes"]),
+                int(row["block_size"]),
                 reason,
                 now,
             ),
@@ -184,21 +204,24 @@ def _release_payloads(
     now: str,
     reason: str,
 ) -> tuple[int, int]:
-    """Release ``counts`` references per payload.  Returns (rows, bytes) freed."""
+    """Release ``counts`` references per payload.  Returns (rows, bytes) freed.
+
+    The released bytes are the logical block sizes, matching ``reclaim_events``.
+    """
     freed_rows = 0
     freed_bytes = 0
     for payload_id, count in counts.items():
         if count <= 0:
             continue
         row = conn.execute(
-            "SELECT block_size, length(data) AS data_bytes FROM payloads WHERE id = ?",
+            "SELECT block_size FROM payloads WHERE id = ?",
             (payload_id,),
         ).fetchone()
         if row is None:
             raise ServiceError(500, "dangling payload reference", "internal_invariant")
         if _add_ref(conn, payload_id, -count, now, reason):
             freed_rows += 1
-            freed_bytes += int(row["data_bytes"])
+            freed_bytes += int(row["block_size"])
     return freed_rows, freed_bytes
 
 
@@ -280,7 +303,8 @@ class BlockStoreService:
                 raise ServiceError(404, f"base '{base_id}' not found", "base_not_found")
             self._check_index(block_index, int(base["block_count"]))
             row = conn.execute(
-                "SELECT p.data FROM base_blocks b JOIN payloads p ON p.id = b.payload_id "
+                "SELECT p.data, p.block_size FROM base_blocks b "
+                "JOIN payloads p ON p.id = b.payload_id "
                 "WHERE b.base_id = ? AND b.block_index = ?",
                 (base_id, block_index),
             ).fetchone()
@@ -290,7 +314,7 @@ class BlockStoreService:
                     "base content has been retired and is no longer readable",
                     "base_retired",
                 )
-            return bytes(row["data"])
+            return _payload_bytes(int(row["block_size"]), row["data"])
 
     def prepare_retirement(self, base_id: str) -> dict:
         """Enter the writable retirement phase (``active -> retiring``)."""
@@ -600,7 +624,7 @@ class BlockStoreService:
                 )
             self._check_index(block_index, int(volume["block_count"]))
             row = conn.execute(
-                "SELECT p.data, vb.origin FROM volume_blocks vb "
+                "SELECT p.data, p.block_size, vb.origin FROM volume_blocks vb "
                 "JOIN payloads p ON p.id = vb.payload_id "
                 "WHERE vb.volume_id = ? AND vb.block_index = ?",
                 (volume_id, block_index),
@@ -616,7 +640,7 @@ class BlockStoreService:
                 "block_index": block_index,
                 "block_size": int(volume["block_size"]),
                 "origin": row["origin"],
-                "data": bytes(row["data"]),
+                "data": _payload_bytes(int(row["block_size"]), row["data"]),
             }
 
     def list_volume_blocks(
@@ -633,7 +657,7 @@ class BlockStoreService:
                     404, f"volume '{volume_id}' not found", "volume_not_found"
                 )
             rows = conn.execute(
-                "SELECT vb.block_index, vb.origin, p.content_hash, p.data "
+                "SELECT vb.block_index, vb.origin, p.content_hash, p.data, p.block_size "
                 "FROM volume_blocks vb JOIN payloads p ON p.id = vb.payload_id "
                 "WHERE vb.volume_id = ? ORDER BY vb.block_index",
                 (volume_id,),
@@ -648,13 +672,19 @@ class BlockStoreService:
             )
         blocks = []
         for row in rows:
+            block_size = int(row["block_size"])
+            # Live payloads always carry their content address, including
+            # all-zero ones; the hash is preserved even though no bytes are
+            # stored for zero content.
             entry = {
                 "block_index": int(row["block_index"]),
                 "origin": row["origin"],
                 "sha256": row["content_hash"],
             }
             if include_data:
-                entry["data_base64"] = base64.b64encode(bytes(row["data"])).decode("ascii")
+                entry["data_base64"] = base64.b64encode(
+                    _payload_bytes(block_size, row["data"])
+                ).decode("ascii")
             blocks.append(entry)
         return {
             "volume_id": volume_id,
@@ -818,11 +848,16 @@ class BlockStoreService:
                 conn.execute("SELECT COUNT(*) FROM volumes").fetchone()[0]
             )
             payload_row = conn.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(length(data)), 0) AS bytes, "
+                "SELECT COUNT(*) AS n, "
+                "COALESCE(SUM(block_size), 0) AS logical_bytes, "
+                "COALESCE(SUM(length(data)), 0) AS stored_bytes, "
+                "COALESCE(SUM(data IS NULL), 0) AS zero_payloads, "
                 "COALESCE(SUM(refcount), 0) AS refs FROM payloads WHERE free = 0"
             ).fetchone()
             free_row = conn.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(length(data)), 0) AS bytes "
+                "SELECT COUNT(*) AS n, "
+                "COALESCE(SUM(block_size), 0) AS logical_bytes, "
+                "COALESCE(SUM(length(data)), 0) AS stored_bytes "
                 "FROM payloads WHERE free = 1"
             ).fetchone()
             volume_blocks = {
@@ -849,16 +884,22 @@ class BlockStoreService:
             "volume_blocks_by_origin": volume_blocks,
             "payloads": {
                 "distinct": int(payload_row["n"]),
-                "stored_bytes": int(payload_row["bytes"]),
+                # ``logical_bytes`` is what the referenced blocks would occupy;
+                # ``stored_bytes`` is what SQLite actually holds in ``data``
+                # (zero blocks and free slots store nothing).
+                "logical_bytes": int(payload_row["logical_bytes"]),
+                "stored_bytes": int(payload_row["stored_bytes"]),
+                "zero_payloads": int(payload_row["zero_payloads"]),
                 "total_references": int(payload_row["refs"]),
             },
             "free_slots": {
                 "count": int(free_row["n"]),
-                "bytes": int(free_row["bytes"]),
+                "logical_bytes": int(free_row["logical_bytes"]),
+                "stored_bytes": int(free_row["stored_bytes"]),
             },
             "reclaim": {
                 "events": int(reclaim["n"]),
-                "bytes_released": int(reclaim["bytes"]),
+                "logical_bytes_released": int(reclaim["bytes"]),
                 "slots_reused": int(reclaim["reused"]),
             },
             "database": {
@@ -967,13 +1008,67 @@ class BlockStoreService:
                             "stored_blocks": int(row["actual"]),
                         }
                     )
-            # 5. free slots must be zero-filled and unaddressable.
-            bad_free = conn.execute(
-                "SELECT COUNT(*) FROM payloads "
-                "WHERE free = 1 AND (content_hash IS NOT NULL OR data <> zeroblob(length(data)))"
-            ).fetchone()[0]
-            if int(bad_free):
-                issues.append({"check": "free_slots_zeroed", "count": int(bad_free)})
+            # 5. every payload's stored form must match its content address:
+            #    NULL data means all zeros (so the hash must be the zero hash);
+            #    non-NULL data must be exactly block_size bytes and hash to the
+            #    recorded digest.  Free slots must be unaddressable and empty.
+            rows = conn.execute(
+                "SELECT id, block_size, content_hash, data, free FROM payloads"
+            ).fetchall()
+            for row in rows:
+                block_size = int(row["block_size"])
+                digest = row["content_hash"]
+                data = row["data"]
+                if int(row["free"]) == 1:
+                    if digest is not None or data is not None:
+                        issues.append(
+                            {"check": "free_slot_empty", "payload_id": int(row["id"])}
+                        )
+                    continue
+                if digest is None:
+                    issues.append(
+                        {"check": "live_payload_unhashed", "payload_id": int(row["id"])}
+                    )
+                    continue
+                if data is None:
+                    expected = hashlib.sha256(bytes(block_size)).hexdigest()
+                    if digest != expected:
+                        issues.append(
+                            {
+                                "check": "zero_payload_hash",
+                                "payload_id": int(row["id"]),
+                                "stored": digest,
+                                "expected": expected,
+                            }
+                        )
+                else:
+                    stored = bytes(data)
+                    if len(stored) != block_size:
+                        issues.append(
+                            {
+                                "check": "payload_length",
+                                "payload_id": int(row["id"]),
+                                "stored": len(stored),
+                                "expected": block_size,
+                            }
+                        )
+                    if not any(stored):
+                        issues.append(
+                            {
+                                "check": "zero_payload_stored",
+                                "payload_id": int(row["id"]),
+                            }
+                        )
+                    actual = hashlib.sha256(stored).hexdigest()
+                    if actual != digest:
+                        issues.append(
+                            {
+                                "check": "payload_hash",
+                                "payload_id": int(row["id"]),
+                                "stored": digest,
+                                "actual": actual,
+                            }
+                        )
             counts = {
                 "payloads": int(
                     conn.execute(
